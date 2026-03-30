@@ -15,7 +15,7 @@ use super::SentruxApp;
 use super::draw_panels;
 
 impl SentruxApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<String>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<String>, exclude_dirs: std::collections::HashSet<String>) -> Self {
         let ctx = &cc.egui_ctx;
 
         let mut state = AppState::new();
@@ -27,6 +27,7 @@ impl SentruxApp {
         if let Some(path) = initial_path {
             state.root_path = Some(path);
         }
+        state.exclude_dirs = exclude_dirs;
 
         // Load fonts after prefs so load_cjk_fonts setting is respected.
         // Also check SENTRUX_NO_CJK env var as an override.

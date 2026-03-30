@@ -35,6 +35,9 @@ pub struct McpState {
     pub cached_arch: Option<arch::ArchReport>,
     pub baseline: Option<arch::ArchBaseline>,
     pub cached_evolution: Option<evolution::EvolutionReport>,
+    /// Directories excluded from scanning — set by the initial scan call,
+    /// reused by rescan and session_end for consistency.
+    pub exclude_dirs: std::collections::HashSet<String>,
 }
 
 /// Run the MCP server loop. Blocks until stdin is closed.
@@ -61,6 +64,7 @@ pub fn run_mcp_server(register_extra: Option<&dyn Fn(&mut registry::ToolRegistry
         cached_arch: None,
         baseline: None,
         cached_evolution: None,
+        exclude_dirs: std::collections::HashSet::new(),
     };
 
     for line in stdin.lock().lines() {

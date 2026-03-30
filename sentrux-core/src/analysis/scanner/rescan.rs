@@ -5,7 +5,7 @@
 
 use super::common::{
     ScanLimits, ScanResult, count_lines_from_bytes, detect_lang,
-    should_ignore_dir, should_ignore_file, MAX_FILES,
+    should_exclude_user_dir, should_ignore_file, MAX_FILES,
 };
 use super::tree::build_tree;
 use crate::core::types::AppError;
@@ -36,7 +36,7 @@ pub fn rescan_changed(
     let mut files: Vec<FileNode> = crate::core::snapshot::flatten_files(&old_snap.root);
 
     // Expand directories and classify into reparse vs deleted
-    let expanded = expand_directory_events(root, changed_rel_paths, max_file_size_bytes);
+    let expanded = expand_directory_events(root, changed_rel_paths, max_file_size_bytes, &limits.exclude_dirs);
     let (to_reparse, deleted) = classify_changed_paths(root, &expanded, max_file_size_bytes);
 
     // Remove deleted files — exact match OR prefix match for deleted directories.
@@ -78,12 +78,13 @@ fn expand_directory_events(
     root: &Path,
     changed_rel_paths: &[String],
     max_file_size_bytes: u64,
+    user_excludes: &std::collections::HashSet<String>,
 ) -> Vec<String> {
     let mut expanded: Vec<String> = Vec::new();
     for rel in changed_rel_paths {
         let abs = root.join(rel);
         if abs.exists() && abs.is_dir() {
-            expand_single_dir(root, &abs, max_file_size_bytes, &mut expanded);
+            expand_single_dir(root, &abs, max_file_size_bytes, user_excludes, &mut expanded);
         } else {
             expanded.push(rel.clone());
         }
@@ -124,18 +125,20 @@ fn expand_single_dir(
     root: &Path,
     dir_abs: &Path,
     max_file_size_bytes: u64,
+    user_excludes: &std::collections::HashSet<String>,
     out: &mut Vec<String>,
 ) {
+    let excludes = user_excludes.clone();
     for entry in ignore::WalkBuilder::new(dir_abs)
         .hidden(true)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .max_depth(Some(20))
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             let name = entry.file_name().to_string_lossy();
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                return !should_ignore_dir(&name);
+                return !should_exclude_user_dir(&name, &excludes);
             }
             true
         })

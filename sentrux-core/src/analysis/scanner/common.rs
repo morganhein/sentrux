@@ -33,7 +33,7 @@ pub struct ScanResult {
 }
 
 /// Resource limits for scanning — always passed together across scan functions.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScanLimits {
     /// Maximum file size in KB to include in scan
     pub max_file_size_kb: u64,
@@ -41,6 +41,20 @@ pub struct ScanLimits {
     pub max_parse_size_kb: usize,
     /// Maximum call targets per call name before skipping
     pub max_call_targets: usize,
+    /// User-specified directories to exclude (merged from CLI flags and config).
+    /// Checked alongside `ALL_IGNORED_DIRS` during path filtering.
+    pub exclude_dirs: std::collections::HashSet<String>,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_file_size_kb: 2048,
+            max_parse_size_kb: 512,
+            max_call_targets: 5,
+            exclude_dirs: std::collections::HashSet::new(),
+        }
+    }
 }
 
 /// Detect language from file extension — delegates to lang_registry,
@@ -95,6 +109,12 @@ const IGNORED_EXTENSIONS: &[&str] = &[
 /// Checks both global ignored dirs and per-language ignored dirs from plugins.
 pub(crate) fn should_ignore_dir(name: &str) -> bool {
     ALL_IGNORED_DIRS.contains(name)
+}
+
+/// Check if a directory should be excluded — combines hardcoded ignores with
+/// user-specified exclusions from CLI flags and config.
+pub(crate) fn should_exclude_user_dir(name: &str, user_excludes: &std::collections::HashSet<String>) -> bool {
+    should_ignore_dir(name) || user_excludes.contains(name)
 }
 
 /// Check if a file should be ignored based on its extension.

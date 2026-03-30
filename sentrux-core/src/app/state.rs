@@ -93,6 +93,8 @@ pub struct AppState {
     pub focus_mode: FocusMode,
     /// User-tunable rendering parameters
     pub settings: Settings,
+    /// User-specified directories to exclude from scanning (from CLI --exclude-dir)
+    pub exclude_dirs: std::collections::HashSet<String>,
     /// Whether the settings panel is currently open
     pub settings_open: bool,
 
@@ -264,6 +266,7 @@ impl AppState {
             show_all_edges: false,
             focus_mode: FocusMode::All,
             settings: Settings::default(),
+            exclude_dirs: std::collections::HashSet::new(),
             settings_open: false,
             layout_pending: false,
             layout_request_dropped: false,

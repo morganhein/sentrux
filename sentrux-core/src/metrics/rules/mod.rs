@@ -52,6 +52,10 @@ pub struct RulesConfig {
     /// Explicit deny rules between file patterns.
     #[serde(default)]
     pub boundaries: Vec<BoundaryRule>,
+
+    /// Scan-time settings (directory exclusions, etc.).
+    #[serde(default)]
+    pub scan: ScanConfig,
 }
 
 /// Per-language section in rules.toml.
@@ -70,6 +74,11 @@ impl RulesConfig {
             Some(lc) => self.constraints.merge(&lc.constraints),
             None => self.constraints.clone(),
         }
+    }
+
+    /// Collect exclude_dirs from config as a HashSet for O(1) lookups.
+    pub fn exclude_dirs_set(&self) -> std::collections::HashSet<String> {
+        self.scan.exclude_dirs.iter().cloned().collect()
     }
 }
 
@@ -98,10 +107,23 @@ pub struct BoundaryRule {
     pub reason: String,
 }
 
+/// Scan-time configuration from `.sentrux/rules.toml`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ScanConfig {
+    /// Directories to exclude from scanning (by component name).
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+}
+
 
 // ── Loading ──
 
 impl RulesConfig {
+    /// Parse rules from a TOML string.
+    pub fn load_from_str(content: &str) -> Result<Self, String> {
+        toml::from_str(content).map_err(|e| format!("Failed to parse: {e}"))
+    }
+
     /// Load rules from a TOML file.
     pub fn load(path: &Path) -> Result<Self, String> {
         let content = std::fs::read_to_string(path)

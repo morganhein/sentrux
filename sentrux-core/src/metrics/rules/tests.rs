@@ -288,4 +288,38 @@ to = "src/scanner.rs"
         assert!(result.passed, "no rules = no violations");
         assert_eq!(result.rules_checked, 0);
     }
+
+    // ── ScanConfig tests ──
+
+    #[test]
+    fn scan_config_parses_exclude_dirs() {
+        let toml_str = r#"
+[constraints]
+max_cycles = 0
+
+[scan]
+exclude_dirs = ["generated", "fixtures"]
+"#;
+        let config: RulesConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.scan.exclude_dirs, vec!["generated", "fixtures"]);
+    }
+
+    #[test]
+    fn scan_config_defaults_when_absent() {
+        let config: RulesConfig = toml::from_str("[constraints]\nmax_cycles = 0").unwrap();
+        assert!(config.scan.exclude_dirs.is_empty());
+    }
+
+    #[test]
+    fn exclude_dirs_set_returns_hashset() {
+        let toml_str = r#"
+[scan]
+exclude_dirs = ["a", "b", "a"]
+"#;
+        let config: RulesConfig = toml::from_str(toml_str).unwrap();
+        let set = config.exclude_dirs_set();
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("a"));
+        assert!(set.contains("b"));
+    }
 }

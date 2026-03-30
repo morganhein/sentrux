@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 // ── Scan helper (shared by scan, rescan, session_end) ──
 
-pub(crate) fn do_scan(root: &Path) -> Result<(Snapshot, metrics::HealthReport, arch::ArchReport), String> {
+pub(crate) fn do_scan(root: &Path, exclude_dirs: std::collections::HashSet<String>) -> Result<(Snapshot, metrics::HealthReport, arch::ArchReport), String> {
     let root_str = root.to_str().ok_or("Invalid path encoding")?;
     let s = crate::core::settings::Settings::default();
     let result = scanner::scan_directory(
@@ -30,6 +30,7 @@ pub(crate) fn do_scan(root: &Path) -> Result<(Snapshot, metrics::HealthReport, a
             max_file_size_kb: s.max_file_size_kb,
             max_parse_size_kb: s.max_parse_size_kb,
             max_call_targets: s.max_call_targets,
+            exclude_dirs,
         },
         None, // MCP scans are not cancellable
     ).map_err(|e| format!("Scan failed: {e}"))?;
@@ -50,7 +51,12 @@ pub fn scan_def() -> ToolDef {
         input_schema: json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Absolute path to the directory to scan" }
+                "path": { "type": "string", "description": "Absolute path to the directory to scan" },
+                "exclude_dirs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Directory names to exclude from scanning (e.g. [\"generated\", \"fixtures\"])"
+                }
             },
             "required": ["path"]
         }),
@@ -64,12 +70,17 @@ fn handle_scan(args: &Value, _tier: &Tier, state: &mut McpState) -> Result<Value
     let path = args.get("path").and_then(|p| p.as_str())
         .ok_or("Missing 'path' argument")?;
 
+    let exclude_dirs: std::collections::HashSet<String> = args.get("exclude_dirs")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+
     let root = PathBuf::from(path);
     if !root.is_dir() {
         return Err(format!("Not a directory: {path}"));
     }
 
-    let (snapshot, health, arch_report) = do_scan(&root)?;
+    let (snapshot, health, arch_report) = do_scan(&root, exclude_dirs.clone())?;
 
     let result = json!({
         "scanned": path,
@@ -80,6 +91,7 @@ fn handle_scan(args: &Value, _tier: &Tier, state: &mut McpState) -> Result<Value
     });
 
     state.scan_root = Some(root);
+    state.exclude_dirs = exclude_dirs;
     state.cached_snapshot = Some(Arc::new(snapshot));
     state.cached_health = Some(health);
     state.cached_arch = Some(arch_report);
@@ -219,8 +231,9 @@ fn handle_session_end(_args: &Value, _tier: &Tier, state: &mut McpState) -> Resu
     // Clone to avoid borrow conflict: we read root+baseline, then mutate state.
     let root = state.scan_root.clone().ok_or("No scan root. Call 'scan' first.")?;
     let baseline = state.baseline.clone().ok_or("No baseline saved. Call 'session_start' first.")?;
+    let excludes = state.exclude_dirs.clone();
 
-    let (snapshot, health, arch_report) = do_scan(&root)?;
+    let (snapshot, health, arch_report) = do_scan(&root, excludes)?;
     let diff = baseline.diff(&health);
 
     let result = json!({
@@ -257,9 +270,10 @@ pub fn rescan_def() -> ToolDef {
 }
 
 fn handle_rescan(_args: &Value, _tier: &Tier, state: &mut McpState) -> Result<Value, String> {
-    // Clone root to avoid borrow conflict
+    // Clone to avoid borrow conflict
     let root = state.scan_root.clone().ok_or("No scan root. Call 'scan' first.")?;
-    let (snapshot, health, arch_report) = do_scan(&root)?;
+    let excludes = state.exclude_dirs.clone();
+    let (snapshot, health, arch_report) = do_scan(&root, excludes)?;
 
     let result = json!({
         "status": "Rescanned",

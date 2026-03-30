@@ -286,6 +286,7 @@ fn blast_grade_real_repo() {
         max_file_size_kb: 512 * 1024,
         max_parse_size_kb: 512 * 1024,
         max_call_targets: 64,
+        ..Default::default()
     };
     let result = crate::analysis::scanner::scan_directory(
         path.to_str().unwrap(), None, None, &limits, None);

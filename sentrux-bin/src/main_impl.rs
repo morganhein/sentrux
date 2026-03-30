@@ -71,6 +71,10 @@ enum Command {
         /// Directory to check
         #[arg(default_value = ".")]
         path: String,
+
+        /// Exclude a directory from scanning (can be specified multiple times)
+        #[arg(long = "exclude-dir", value_name = "DIR")]
+        exclude_dirs: Vec<String>,
     },
 
     /// Structural regression gate — compare against a saved baseline
@@ -82,12 +86,20 @@ enum Command {
         /// Directory to gate
         #[arg(default_value = ".")]
         path: String,
+
+        /// Exclude a directory from scanning (can be specified multiple times)
+        #[arg(long = "exclude-dir", value_name = "DIR")]
+        exclude_dirs: Vec<String>,
     },
 
     /// Open the GUI with a pre-loaded directory
     Scan {
         /// Directory to visualize
         path: Option<String>,
+
+        /// Exclude a directory from scanning (can be specified multiple times)
+        #[arg(long = "exclude-dir", value_name = "DIR")]
+        exclude_dirs: Vec<String>,
     },
 
     /// Start the MCP (Model Context Protocol) server for AI agent integration
@@ -199,11 +211,11 @@ pub fn run() -> eframe::Result<()> {
     }
 
     match cli.command {
-        Some(Command::Check { path }) => {
-            std::process::exit(run_check(&path));
+        Some(Command::Check { path, exclude_dirs }) => {
+            std::process::exit(run_check(&path, &exclude_dirs));
         }
-        Some(Command::Gate { save, path }) => {
-            std::process::exit(run_gate(&path, save));
+        Some(Command::Gate { save, path, exclude_dirs }) => {
+            std::process::exit(run_gate(&path, save, &exclude_dirs));
         }
         Some(Command::Mcp) => {
             app::mcp_server::run_mcp_server(None);
@@ -225,11 +237,12 @@ pub fn run() -> eframe::Result<()> {
             run_pro(action);
             Ok(())
         }
-        Some(Command::Scan { path }) => {
-            run_gui(path)
+        Some(Command::Scan { path, exclude_dirs }) => {
+            let excludes = build_exclude_set(&exclude_dirs, None);
+            run_gui(path, excludes)
         }
         None => {
-            run_gui(cli.path)
+            run_gui(cli.path, std::collections::HashSet::new())
         }
     }
 }
@@ -418,11 +431,39 @@ fn run_analytics(action: Option<AnalyticsAction>) {
 }
 
 // ---------------------------------------------------------------------------
+// Exclude-dir helpers
+// ---------------------------------------------------------------------------
+
+/// Normalize a raw --exclude-dir value: strip trailing slashes, extract last
+/// path component if separators are present. Returns None for empty strings.
+fn normalize_exclude_dir(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() { return None; }
+    let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let name = name.rsplit('\\').next().unwrap_or(name);
+    if name.is_empty() { None } else { Some(name.to_string()) }
+}
+
+/// Merge CLI --exclude-dir flags with config [scan].exclude_dirs into a HashSet.
+fn build_exclude_set(cli_excludes: &[String], config: Option<&metrics::rules::RulesConfig>) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    for raw in cli_excludes {
+        if let Some(name) = normalize_exclude_dir(raw) {
+            set.insert(name);
+        }
+    }
+    if let Some(config) = config {
+        set.extend(config.exclude_dirs_set());
+    }
+    set
+}
+
+// ---------------------------------------------------------------------------
 // Check
 // ---------------------------------------------------------------------------
 
 /// Run architectural rules check from CLI. Returns exit code.
-fn run_check(path: &str) -> i32 {
+fn run_check(path: &str, cli_exclude_dirs: &[String]) -> i32 {
     let root = std::path::Path::new(path);
     if !root.is_dir() {
         eprintln!("Error: not a directory: {path}");
@@ -438,10 +479,11 @@ fn run_check(path: &str) -> i32 {
         }
     };
 
+    let exclude_dirs = build_exclude_set(cli_exclude_dirs, Some(&config));
     eprintln!("Scanning {path}...");
     let result = match analysis::scanner::scan_directory(
         path, None, None,
-        &cli_scan_limits(),
+        &cli_scan_limits(exclude_dirs),
         None,
     ) {
         Ok(r) => r,
@@ -492,7 +534,7 @@ fn print_check_results(
 // ---------------------------------------------------------------------------
 
 /// Run structural regression gate from CLI. Returns exit code.
-fn run_gate(path: &str, save_mode: bool) -> i32 {
+fn run_gate(path: &str, save_mode: bool, cli_exclude_dirs: &[String]) -> i32 {
     let root = std::path::Path::new(path);
     if !root.is_dir() {
         eprintln!("Error: not a directory: {path}");
@@ -501,10 +543,14 @@ fn run_gate(path: &str, save_mode: bool) -> i32 {
 
     let baseline_path = root.join(".sentrux").join("baseline.json");
 
+    // Load [scan] config for directory exclusions (gate doesn't need constraints/layers)
+    let config = metrics::rules::RulesConfig::try_load(root);
+    let exclude_dirs = build_exclude_set(cli_exclude_dirs, config.as_ref());
+
     eprintln!("Scanning {path}...");
     let result = match analysis::scanner::scan_directory(
         path, None, None,
-        &cli_scan_limits(),
+        &cli_scan_limits(exclude_dirs),
         None,
     ) {
         Ok(r) => r,
@@ -826,7 +872,7 @@ fn probe_available_backends() -> Vec<eframe::wgpu::Backends> {
     available
 }
 
-fn run_gui(path: Option<String>) -> eframe::Result<()> {
+fn run_gui(path: Option<String>, exclude_dirs: std::collections::HashSet<String>) -> eframe::Result<()> {
     let initial_path = path
         .map(|p| {
             std::path::Path::new(&p)
@@ -845,7 +891,7 @@ fn run_gui(path: Option<String>) -> eframe::Result<()> {
         let probed = probe_available_backends();
         if probed.is_empty() {
             // No hardware GPU — try software rendering via glow (OpenGL)
-            return run_gui_glow(initial_path);
+            return run_gui_glow(initial_path, exclude_dirs);
         }
         probed
     };
@@ -884,13 +930,14 @@ fn run_gui(path: Option<String>) -> eframe::Result<()> {
         };
 
         let path_clone = initial_path.clone();
+        let excludes_clone = exclude_dirs.clone();
         // catch_unwind as safety net: wgpu can panic on surface creation
         // even when adapter enumeration succeeded (driver bugs, missing DRI3)
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             eframe::run_native(
                 "Sentrux",
                 options,
-                Box::new(move |cc| Ok(Box::new(app::SentruxApp::new(cc, path_clone)))),
+                Box::new(move |cc| Ok(Box::new(app::SentruxApp::new(cc, path_clone, excludes_clone)))),
             )
         }));
 
@@ -906,7 +953,7 @@ fn run_gui(path: Option<String>) -> eframe::Result<()> {
 
         if i + 1 == backend_attempts.len() {
             // All wgpu backends failed — fall back to glow (software OpenGL)
-            return run_gui_glow(initial_path);
+            return run_gui_glow(initial_path, exclude_dirs);
         }
     }
     Ok(())
@@ -914,7 +961,7 @@ fn run_gui(path: Option<String>) -> eframe::Result<()> {
 
 /// Fallback GUI using glow (OpenGL) renderer — works on systems without
 /// hardware GPU (VMs, RDP, headless servers with software OpenGL).
-fn run_gui_glow(initial_path: Option<String>) -> eframe::Result<()> {
+fn run_gui_glow(initial_path: Option<String>, exclude_dirs: std::collections::HashSet<String>) -> eframe::Result<()> {
     sentrux_core::debug_log!("[gpu] falling back to glow (software OpenGL)");
     let version = env!("CARGO_PKG_VERSION");
     let title = {
@@ -937,7 +984,7 @@ fn run_gui_glow(initial_path: Option<String>) -> eframe::Result<()> {
     eframe::run_native(
         "Sentrux",
         options,
-        Box::new(move |cc| Ok(Box::new(app::SentruxApp::new(cc, initial_path)))),
+        Box::new(move |cc| Ok(Box::new(app::SentruxApp::new(cc, initial_path, exclude_dirs)))),
     )
 }
 
@@ -945,12 +992,13 @@ fn run_gui_glow(initial_path: Option<String>) -> eframe::Result<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn cli_scan_limits() -> analysis::scanner::common::ScanLimits {
+fn cli_scan_limits(exclude_dirs: std::collections::HashSet<String>) -> analysis::scanner::common::ScanLimits {
     let s = core::settings::Settings::default();
     analysis::scanner::common::ScanLimits {
         max_file_size_kb: s.max_file_size_kb,
         max_parse_size_kb: s.max_parse_size_kb,
         max_call_targets: s.max_call_targets,
+        exclude_dirs,
     }
 }
 
@@ -1040,4 +1088,65 @@ fn ensure_grammars_installed() {
         eprintln!("  URL: {url}");
     }
     eprintln!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_exclude_dir_plain() {
+        assert_eq!(normalize_exclude_dir("vendor"), Some("vendor".into()));
+    }
+
+    #[test]
+    fn normalize_exclude_dir_trailing_slash() {
+        assert_eq!(normalize_exclude_dir("vendor/"), Some("vendor".into()));
+    }
+
+    #[test]
+    fn normalize_exclude_dir_path_with_separator() {
+        assert_eq!(normalize_exclude_dir("src/vendor"), Some("vendor".into()));
+    }
+
+    #[test]
+    fn normalize_exclude_dir_path_with_trailing_slash() {
+        assert_eq!(normalize_exclude_dir("src/vendor/"), Some("vendor".into()));
+    }
+
+    #[test]
+    fn normalize_exclude_dir_empty() {
+        assert_eq!(normalize_exclude_dir(""), None);
+    }
+
+    #[test]
+    fn normalize_exclude_dir_just_slash() {
+        assert_eq!(normalize_exclude_dir("/"), None);
+    }
+
+    #[test]
+    fn build_exclude_set_merges_cli_and_config() {
+        let config = metrics::rules::RulesConfig::load_from_str(
+            "[scan]\nexclude_dirs = [\"from_config\"]"
+        ).unwrap();
+        let set = build_exclude_set(&["from_cli".into()], Some(&config));
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("from_cli"));
+        assert!(set.contains("from_config"));
+    }
+
+    #[test]
+    fn build_exclude_set_deduplicates() {
+        let config = metrics::rules::RulesConfig::load_from_str(
+            "[scan]\nexclude_dirs = [\"vendor\"]"
+        ).unwrap();
+        let set = build_exclude_set(&["vendor".into()], Some(&config));
+        assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn build_exclude_set_no_config() {
+        let set = build_exclude_set(&["vendor".into(), "dist".into()], None);
+        assert_eq!(set.len(), 2);
+    }
 }

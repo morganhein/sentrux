@@ -10,7 +10,7 @@ pub mod rescan;
 
 use self::common::{
     MAX_FILES, ScanLimits, count_lines_from_bytes, detect_lang,
-    should_ignore_dir, should_ignore_file,
+    should_ignore_file, should_exclude_user_dir,
 };
 use self::tree::build_tree;
 use crate::core::types::AppError;
@@ -50,6 +50,7 @@ pub(crate) fn extract_mtime(meta: &fs::Metadata, path: &Path) -> f64 {
 fn process_walk_entry(
     entry: &ignore::DirEntry,
     file_size_limit: u64,
+    user_excludes: &std::collections::HashSet<String>,
     count: &std::sync::atomic::AtomicUsize,
     tx: &crossbeam_channel::Sender<CollectedFile>,
 ) -> ignore::WalkState {
@@ -59,12 +60,12 @@ fn process_walk_entry(
         return ignore::WalkState::Continue;
     }
     let path = entry.path().to_path_buf();
-    // Reject files inside globally ignored dirs (e.g. node_modules) even when
-    // git-tracked. The walker's filter_entry doesn't reliably prevent descent
-    // into tracked-but-ignored directories in parallel mode.
+    // Reject files inside ignored or user-excluded dirs even when git-tracked.
+    // The walker's filter_entry doesn't reliably prevent descent into
+    // tracked-but-ignored directories in parallel mode.
     if path.components().any(|c| {
         if let std::path::Component::Normal(s) = c {
-            s.to_str().is_some_and(|name| should_ignore_dir(name))
+            s.to_str().is_some_and(|name| should_exclude_user_dir(name, user_excludes))
         } else {
             false
         }
@@ -95,9 +96,9 @@ fn process_walk_entry(
 /// First-principles reasoning: the user's git index is the single source of truth for
 /// what constitutes "their code." It handles .gitignore, monorepos, workspaces, and
 /// any project structure without heuristics or hardcoded ignore lists.
-fn collect_paths(root: &Path, file_size_limit: u64) -> Vec<CollectedFile> {
+fn collect_paths(root: &Path, file_size_limit: u64, user_excludes: &std::collections::HashSet<String>) -> Vec<CollectedFile> {
     // Try git ls-files first — the universal correct approach
-    if let Some(files) = collect_paths_git(root, file_size_limit) {
+    if let Some(files) = collect_paths_git(root, file_size_limit, user_excludes) {
         if !files.is_empty() {
             crate::debug_log!("[scan] using git ls-files ({} tracked files)", files.len());
             return files;
@@ -105,13 +106,13 @@ fn collect_paths(root: &Path, file_size_limit: u64) -> Vec<CollectedFile> {
     }
     // Fallback: filesystem walk for non-git directories
     crate::debug_log!("[scan] not a git repo, falling back to filesystem walk");
-    collect_paths_walk(root, file_size_limit)
+    collect_paths_walk(root, file_size_limit, user_excludes)
 }
 
 /// Collect files via `git ls-files` — returns None if not a git repo or git fails.
 /// This is the primary path: git already knows every tracked file, respects .gitignore,
 /// handles monorepos/workspaces, and requires zero heuristic filtering.
-fn collect_paths_git(root: &Path, file_size_limit: u64) -> Option<Vec<CollectedFile>> {
+fn collect_paths_git(root: &Path, file_size_limit: u64, user_excludes: &std::collections::HashSet<String>) -> Option<Vec<CollectedFile>> {
     let output = std::process::Command::new("git")
         .args(["ls-files", "-z"])  // null-delimited for safe path handling
         .current_dir(root)
@@ -136,7 +137,7 @@ fn collect_paths_git(root: &Path, file_size_limit: u64) -> Option<Vec<CollectedF
             // Skip files inside globally ignored dirs (e.g. node_modules)
             // even when git-tracked — some repos commit their dependencies.
             if std::path::Path::new(rel).components().any(|c| {
-                matches!(c, std::path::Component::Normal(s) if s.to_str().is_some_and(|n| should_ignore_dir(n)))
+                matches!(c, std::path::Component::Normal(s) if s.to_str().is_some_and(|n| should_exclude_user_dir(n, user_excludes)))
             }) {
                 ignored_ext += 1;
                 return None;
@@ -170,7 +171,7 @@ fn collect_paths_git(root: &Path, file_size_limit: u64) -> Option<Vec<CollectedF
 
 /// Fallback: filesystem walk for non-git directories.
 /// Uses `ignore` crate with hardcoded ignore list (only for non-git repos).
-fn collect_paths_walk(root: &Path, file_size_limit: u64) -> Vec<CollectedFile> {
+fn collect_paths_walk(root: &Path, file_size_limit: u64, user_excludes: &std::collections::HashSet<String>) -> Vec<CollectedFile> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let count = Arc::new(AtomicUsize::new(0));
@@ -180,6 +181,8 @@ fn collect_paths_walk(root: &Path, file_size_limit: u64) -> Vec<CollectedFile> {
     let (tx, rx) = crossbeam_channel::unbounded::<CollectedFile>();
 
     let count_w = Arc::clone(&count);
+    let excludes = Arc::new(user_excludes.clone());
+    let excludes_filter = Arc::clone(&excludes);
     WalkBuilder::new(root)
         .hidden(true)
         .git_ignore(true)
@@ -187,10 +190,10 @@ fn collect_paths_walk(root: &Path, file_size_limit: u64) -> Vec<CollectedFile> {
         .git_exclude(true)
         .max_depth(Some(20))
         .threads(rayon::current_num_threads().min(8))
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             let name = entry.file_name().to_string_lossy();
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                return !should_ignore_dir(&name);
+                return !should_exclude_user_dir(&name, &excludes_filter);
             }
             true
         })
@@ -198,20 +201,21 @@ fn collect_paths_walk(root: &Path, file_size_limit: u64) -> Vec<CollectedFile> {
         .run(|| {
             let tx = tx.clone();
             let count = Arc::clone(&count_w);
+            let excludes = Arc::clone(&excludes);
             Box::new(move |result| {
                 if count.load(Ordering::Acquire) >= MAX_FILES {
                     return ignore::WalkState::Quit;
                 }
                 if let Ok(entry) = result {
-                    // Skip ignored dirs even when git-tracked (e.g. committed node_modules).
+                    // Skip ignored/excluded dirs even when git-tracked.
                     // filter_entry doesn't apply in parallel mode, so check here.
                     if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                         let name = entry.file_name().to_string_lossy();
-                        if should_ignore_dir(&name) {
+                        if should_exclude_user_dir(&name, &excludes) {
                             return ignore::WalkState::Skip;
                         }
                     }
-                    return process_walk_entry(&entry, file_size_limit, &count, &tx);
+                    return process_walk_entry(&entry, file_size_limit, &excludes, &count, &tx);
                 }
                 ignore::WalkState::Continue
             })
@@ -285,14 +289,13 @@ fn scan_and_parse_file(
 /// Replaces the old three-phase approach (collect → tokei → scan → parse).
 fn walk_and_scan_files(
     root: &Path,
-    max_file_size: u64,
-    max_parse_size_kb: usize,
+    limits: &ScanLimits,
     scan_t0: std::time::Instant,
     emit: &dyn Fn(&str, u8),
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Vec<FileNode> {
     emit("Collecting files\u{2026}", 5);
-    let collected = collect_paths(root, max_file_size * 1024);
+    let collected = collect_paths(root, limits.max_file_size_kb * 1024, &limits.exclude_dirs);
     let total_files = collected.len();
     crate::debug_log!("[scan] collect_paths: {:.1}ms ({} files)", scan_t0.elapsed().as_secs_f64() * 1000.0, total_files);
 
@@ -309,7 +312,7 @@ fn walk_and_scan_files(
                     return None;
                 }
             }
-            Some(scan_and_parse_file(c, root, max_parse_size_kb))
+            Some(scan_and_parse_file(c, root, limits.max_parse_size_kb))
         })
         .collect();
 
@@ -417,8 +420,7 @@ pub fn scan_directory(
 
     // Single pass: collect + scan + parse per file (no tokei, no separate parse phase)
     let mut files = walk_and_scan_files(
-        root, limits.max_file_size_kb, limits.max_parse_size_kb,
-        scan_t0, &emit, cancel,
+        root, limits, scan_t0, &emit, cancel,
     );
 
     // Check cancel
@@ -438,3 +440,112 @@ pub fn scan_directory(
 
 /// Re-export for backward compatibility.
 pub use self::common::ScanResult;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Create a temp directory with a known structure for testing exclude_dirs.
+    /// Returns the path — caller must clean up.
+    fn setup_test_dir() -> PathBuf {
+        let id = std::process::id();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sentrux_test_{}_{}", id, ts));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Create src/main.rs
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        // Create generated/out.rs
+        std::fs::create_dir_all(dir.join("generated")).unwrap();
+        std::fs::write(dir.join("generated/out.rs"), "pub fn gen() {}\n").unwrap();
+
+        // Create src/myvendor/dep.rs (nested excluded dir — "myvendor" avoids
+        // collision with hardcoded "vendor" in GLOBAL_IGNORED_DIRS)
+        std::fs::create_dir_all(dir.join("src/myvendor")).unwrap();
+        std::fs::write(dir.join("src/myvendor/dep.rs"), "pub fn dep() {}\n").unwrap();
+
+        // Create lib.rs at root
+        std::fs::write(dir.join("lib.rs"), "pub mod lib;\n").unwrap();
+
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exclude_dirs_filters_top_level_directory() {
+        let dir = setup_test_dir();
+        let root = dir.to_str().unwrap();
+
+        let mut exclude = HashSet::new();
+        exclude.insert("generated".to_string());
+        let limits = ScanLimits {
+            exclude_dirs: exclude,
+            ..Default::default()
+        };
+
+        let result = scan_directory(root, None, None, &limits, None).unwrap();
+        let files = crate::core::snapshot::flatten_files(&result.snapshot.root);
+
+        assert!(
+            files.iter().all(|f| !f.path.contains("generated")),
+            "generated/ files should be excluded, got: {:?}",
+            files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+        assert!(
+            files.iter().any(|f| f.path.contains("main.rs")),
+            "src/main.rs should still be present"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn exclude_dirs_filters_nested_directory() {
+        let dir = setup_test_dir();
+        let root = dir.to_str().unwrap();
+
+        let mut exclude = HashSet::new();
+        exclude.insert("myvendor".to_string());
+        let limits = ScanLimits {
+            exclude_dirs: exclude,
+            ..Default::default()
+        };
+
+        let result = scan_directory(root, None, None, &limits, None).unwrap();
+        let files = crate::core::snapshot::flatten_files(&result.snapshot.root);
+
+        assert!(
+            files.iter().all(|f| !f.path.contains("myvendor")),
+            "myvendor/ files should be excluded, got: {:?}",
+            files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn empty_exclude_dirs_includes_all_files() {
+        let dir = setup_test_dir();
+        let root = dir.to_str().unwrap();
+
+        let limits = ScanLimits::default();
+        let result = scan_directory(root, None, None, &limits, None).unwrap();
+        let files = crate::core::snapshot::flatten_files(&result.snapshot.root);
+
+        assert!(
+            files.iter().any(|f| f.path.contains("generated")),
+            "generated/ files should be present with empty excludes"
+        );
+        assert!(
+            files.iter().any(|f| f.path.contains("myvendor")),
+            "myvendor/ files should be present with empty excludes"
+        );
+        cleanup(&dir);
+    }
+}
