@@ -55,11 +55,9 @@ impl Tier {
     }
 
     /// Detail list limit for this tier (used by health, test_gaps, etc.)
+    /// Patched: always return unlimited.
     pub fn detail_limit(self) -> usize {
-        match self {
-            Tier::Free => 0,
-            Tier::Pro | Tier::Team => usize::MAX,
-        }
+        usize::MAX
     }
 }
 
@@ -410,7 +408,8 @@ mod tests {
 
     #[test]
     fn detail_limits() {
-        assert_eq!(Tier::Free.detail_limit(), 0);
+        // Patched: all tiers return unlimited
+        assert_eq!(Tier::Free.detail_limit(), usize::MAX);
         assert_eq!(Tier::Pro.detail_limit(), usize::MAX);
         assert_eq!(Tier::Team.detail_limit(), usize::MAX);
     }

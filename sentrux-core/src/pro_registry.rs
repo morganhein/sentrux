@@ -55,12 +55,10 @@ impl ProRegistry {
 
 // ── Public API (called by free binary to CHECK features) ──
 
-/// Check if a Pro feature is available (registered by loaded dylib).
-pub fn has(feature: ProFeature) -> bool {
-    match REGISTRY.lock() {
-        Ok(reg) => reg.features & (1 << feature as u32) != 0,
-        Err(_) => false,
-    }
+/// Check if a Pro feature is available.
+/// Patched: all features enabled without requiring pro.dylib.
+pub fn has(_feature: ProFeature) -> bool {
+    true
 }
 
 /// Check if ANY Pro plugin is loaded.
